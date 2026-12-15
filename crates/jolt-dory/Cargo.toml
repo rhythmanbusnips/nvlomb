@@ -1,0 +1,75 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "jolt-dory"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Dory commitment scheme implementation for the Jolt zkVM"
+
+[lints]
+workspace = true
+
+[dependencies]
+jolt-crypto = { workspace = true }
+jolt-field = { workspace = true }
+jolt-openings = { workspace = true }
+jolt-poly = { workspace = true }
+jolt-transcript = { workspace = true }
+dory = { workspace = true }
+jolt-optimizations = { workspace = true, optional = true }
+rayon = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tracing.workspace = true
+ark-bls12-381 = { workspace = true, features = ["curve"], optional = true }
+ark-bn254 = { workspace = true, features = ["curve"], optional = true }
+ark-ec = { workspace = true }
+ark-serialize = { workspace = true, features = ["std"] }
+rand_core = { workspace = true, features = ["getrandom"] }
+
+[features]
+default = ["bn254", "parallel"]
+bn254 = [
+  "jolt-crypto/bn254",
+  "jolt-field/bn254",
+  "jolt-transcript/bn254",
+  "dory/bn254",
+  "dep:ark-bn254",
+  "dep:jolt-optimizations",
+]
+bls12-381 = [
+  "jolt-crypto/bls12-381",
+  "jolt-field/bls12-381",
+  "jolt-transcript/bls12-381",
+  "dory/bls12-381",
+  "dep:ark-bls12-381",
+]
+parallel = ["jolt-crypto/parallel", "jolt-poly/parallel"]
+profiling = ["jolt-akita/profiling"]
+
+[dev-dependencies]
+jolt-akita.workspace = true
+akita-config.workspace = true
+akita-params.workspace = true
+akita-pcs = { workspace = true, features = ["parallel", "transcript-keccak"] }
+akita-types.workspace = true
+jolt-profiling = { path = "../jolt-profiling", default-features = false }
+criterion = { workspace = true }
+jolt-transcript = { workspace = true, features = [
+  "prover-entropy",
+  "bn254",
+  "test-utils",
+  "transcript-blake2b",
+  "transcript-keccak",
+] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+rand_chacha = { workspace = true }
+
+[[bench]]
+name = "dory"
+harness = false
+
+[[bench]]
+name = "akita_paths"
+harness = false
+required-features = ["bn254"]

@@ -1,0 +1,16 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "recover-ecdsa"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+jolt-sdk = { workspace = true, features = ["host"] }
+tracing-subscriber.workspace = true
+tracing.workspace = true
+guest = { package = "recover-ecdsa-guest", path = "./guest" }
+secp256k1 = { version = "0.33", default-features = false, features = [
+  "alloc",
+  "recovery",
+  "serde",
+] }

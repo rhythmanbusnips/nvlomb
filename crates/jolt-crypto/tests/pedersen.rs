@@ -1,0 +1,445 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+macro_rules! curve_pedersen_tests {
+    ($mod_name:ident, $curve:ty, $g1:ty, $fr:ty, $vc:ty) => {
+        mod $mod_name {
+            use super::*;
+            use jolt_crypto::{
+                JoltGroup, PedersenSetup, VectorCommitment, VectorCommitmentOpening, VectorOpeningError,
+            };
+            use jolt_field::{Field, Ring};
+            use jolt_poly::EqPolynomial;
+            use rand_chacha::ChaCha20Rng;
+            use rand_core::SeedableRng;
+
+            fn deterministic_setup(count: usize) -> PedersenSetup<$g1> {
+                let mut rng = ChaCha20Rng::seed_from_u64(0xdead);
+                let message_generators: Vec<$g1> =
+                    (0..count).map(|_| <$curve>::random_g1(&mut rng)).collect();
+                let blinding_generator = <$curve>::random_g1(&mut rng);
+                PedersenSetup::new(message_generators, blinding_generator)
+            }
+
+            fn mle_eval(
+                flattened_rows: &[$fr],
+                row_len: usize,
+                row_point: &[$fr],
+                entry_point: &[$fr],
+            ) -> $fr {
+                let row_weights = EqPolynomial::new(row_point.to_vec()).evaluations();
+                let entry_weights = EqPolynomial::new(entry_point.to_vec()).evaluations();
+                let mut result = <$fr>::from_u64(0);
+                for (row_index, row_weight) in row_weights.iter().copied().enumerate() {
+                    let row_offset = row_index * row_len;
+                    for (entry_index, entry_weight) in entry_weights.iter().copied().enumerate() {
+                        if let Some(value) = flattened_rows.get(row_offset + entry_index) {
+                            result += row_weight * entry_weight * *value;
+                        }
+                    }
+                }
+                result
+            }
+
+            fn row_commitments(
+                setup: &PedersenSetup<$g1>,
+                flattened_rows: &[$fr],
+                row_len: usize,
+                row_blindings: &[$fr],
+            ) -> Vec<$g1> {
+                row_blindings
+                    .iter()
+                    .enumerate()
+                    .map(|(row_index, blinding)| {
+                        let row_offset = row_index * row_len;
+                        let mut row = vec![<$fr>::from_u64(0); row_len];
+                        for (entry_index, row_entry) in row.iter_mut().enumerate() {
+                            if let Some(value) = flattened_rows.get(row_offset + entry_index) {
+                                *row_entry = *value;
+                            }
+                        }
+                        <$vc>::commit(setup, &row, blinding)
+                    })
+                    .collect()
+            }
+
+            #[test]
+            fn wrong_blinding_rejected() {
+                let setup = deterministic_setup(4);
+                let mut rng = ChaCha20Rng::seed_from_u64(3);
+
+                let values: Vec<$fr> = (0..4).map(|_| <$fr>::random(&mut rng)).collect();
+                let blinding = <$fr>::random(&mut rng);
+
+                let commitment = <$vc>::commit(&setup, &values, &blinding);
+
+                let wrong_blinding = blinding + <$fr>::from_u64(1);
+                assert!(!<$vc>::verify(
+                    &setup,
+                    &commitment,
+                    &values,
+                    &wrong_blinding
+                ));
+            }
+
+            #[test]
+            fn additive_homomorphism() {
+                let setup = deterministic_setup(3);
+                let mut rng = ChaCha20Rng::seed_from_u64(6);
+
+                let v1: Vec<$fr> = (0..3).map(|_| <$fr>::random(&mut rng)).collect();
+                let v2: Vec<$fr> = (0..3).map(|_| <$fr>::random(&mut rng)).collect();
+                let r1 = <$fr>::random(&mut rng);
+                let r2 = <$fr>::random(&mut rng);
+
+                let c1 = <$vc>::commit(&setup, &v1, &r1);
+                let c2 = <$vc>::commit(&setup, &v2, &r2);
+
+                let v_sum: Vec<$fr> = v1.iter().zip(v2.iter()).map(|(a, b)| *a + *b).collect();
+                let r_sum = r1 + r2;
+                let c_sum = <$vc>::commit(&setup, &v_sum, &r_sum);
+
+                assert_eq!(c1 + c2, c_sum, "Pedersen should be additively homomorphic");
+            }
+
+            #[test]
+            fn zero_blinding_commit() {
+                let setup = deterministic_setup(2);
+                let mut rng = ChaCha20Rng::seed_from_u64(7);
+
+                let values: Vec<$fr> = (0..2).map(|_| <$fr>::random(&mut rng)).collect();
+                let zero = <$fr>::from_u64(0);
+
+                let commitment = <$vc>::commit(&setup, &values, &zero);
+                let expected = <$g1>::msm(&setup.message_generators[..2], &values);
+                assert_eq!(commitment, expected);
+            }
+
+            #[test]
+            #[should_panic(expected = "exceeds generator count")]
+            fn commit_panics_on_exceeding_capacity() {
+                let setup = deterministic_setup(2);
+                let mut rng = ChaCha20Rng::seed_from_u64(9);
+
+                let values: Vec<$fr> = (0..3).map(|_| <$fr>::random(&mut rng)).collect();
+                let blinding = <$fr>::random(&mut rng);
+
+                let _ = <$vc>::commit(&setup, &values, &blinding);
+            }
+
+            #[test]
+            #[should_panic(expected = "at least one message generator")]
+            fn setup_panics_on_empty_generators() {
+                let _ = PedersenSetup::new(Vec::<$g1>::new(), <$g1>::identity());
+            }
+
+            #[test]
+            fn partial_values_uses_prefix_generators() {
+                let setup = deterministic_setup(8);
+                let mut rng = ChaCha20Rng::seed_from_u64(8);
+
+                let values: Vec<$fr> = (0..3).map(|_| <$fr>::random(&mut rng)).collect();
+                let blinding = <$fr>::random(&mut rng);
+
+                let commitment = <$vc>::commit(&setup, &values, &blinding);
+                assert!(<$vc>::verify(
+                    &setup,
+                    &commitment,
+                    &values,
+                    &blinding
+                ));
+            }
+
+            #[test]
+            fn committed_rows_opening_accepts_zero_padded_flattened_rows() {
+                let setup = deterministic_setup(4);
+                let mut rng = ChaCha20Rng::seed_from_u64(11);
+
+                let row_len = 4;
+                let row_point: Vec<$fr> = (0..2).map(|_| <$fr>::random(&mut rng)).collect();
+                let entry_point: Vec<$fr> = (0..2).map(|_| <$fr>::random(&mut rng)).collect();
+                let flattened_rows: Vec<$fr> = (0..10).map(|_| <$fr>::random(&mut rng)).collect();
+                let row_blindings: Vec<$fr> = (0..4).map(|_| <$fr>::random(&mut rng)).collect();
+                let row_commitments =
+                    row_commitments(&setup, &flattened_rows, row_len, &row_blindings);
+
+                let (opening, opened_eval) = <$vc>::open_committed_rows(
+                    &flattened_rows,
+                    &row_blindings,
+                    row_len,
+                    &row_point,
+                    &entry_point,
+                )
+                .unwrap();
+                let verified_eval = <$vc>::verify_committed_rows(
+                    &setup,
+                    &row_commitments,
+                    &row_point,
+                    &entry_point,
+                    &opening,
+                )
+                .unwrap();
+
+                let expected = mle_eval(&flattened_rows, row_len, &row_point, &entry_point);
+                assert_eq!(opened_eval, expected);
+                assert_eq!(verified_eval, expected);
+            }
+
+            #[test]
+            fn committed_rows_opening_handles_single_row_scalar_entry() {
+                let setup = deterministic_setup(1);
+                let value = <$fr>::from_u64(42);
+                let blinding = <$fr>::from_u64(17);
+                let flattened_rows = [value];
+                let row_blindings = [blinding];
+                let row_commitments = [<$vc>::commit(
+                    &setup,
+                    &flattened_rows,
+                    &blinding,
+                )];
+
+                let (opening, opened_eval) = <$vc>::open_committed_rows(
+                    &flattened_rows,
+                    &row_blindings,
+                    1,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+                let verified_eval = <$vc>::verify_committed_rows(
+                    &setup,
+                    &row_commitments,
+                    &[],
+                    &[],
+                    &opening,
+                )
+                .unwrap();
+
+                assert_eq!(opened_eval, value);
+                assert_eq!(verified_eval, value);
+            }
+
+            #[test]
+            fn committed_rows_opening_rejects_tampered_combined_vector() {
+                let setup = deterministic_setup(4);
+                let mut rng = ChaCha20Rng::seed_from_u64(12);
+
+                let row_len = 4;
+                let row_point: Vec<$fr> = (0..2).map(|_| <$fr>::random(&mut rng)).collect();
+                let entry_point: Vec<$fr> = (0..2).map(|_| <$fr>::random(&mut rng)).collect();
+                let flattened_rows: Vec<$fr> = (0..16).map(|_| <$fr>::random(&mut rng)).collect();
+                let row_blindings: Vec<$fr> = (0..4).map(|_| <$fr>::random(&mut rng)).collect();
+                let row_commitments =
+                    row_commitments(&setup, &flattened_rows, row_len, &row_blindings);
+                let (mut opening, _) = <$vc>::open_committed_rows(
+                    &flattened_rows,
+                    &row_blindings,
+                    row_len,
+                    &row_point,
+                    &entry_point,
+                )
+                .unwrap();
+
+                opening.combined_vector[0] += <$fr>::from_u64(1);
+                let err = <$vc>::verify_committed_rows(
+                    &setup,
+                    &row_commitments,
+                    &row_point,
+                    &entry_point,
+                    &opening,
+                )
+                .unwrap_err();
+                assert!(matches!(err, VectorOpeningError::CommitmentMismatch));
+            }
+
+            #[test]
+            fn committed_rows_opening_rejects_wrong_row_commitment() {
+                let setup = deterministic_setup(4);
+                let mut rng = ChaCha20Rng::seed_from_u64(14);
+
+                let row_len = 4;
+                let row_point: Vec<$fr> = (0..2).map(|_| <$fr>::random(&mut rng)).collect();
+                let entry_point: Vec<$fr> = (0..2).map(|_| <$fr>::random(&mut rng)).collect();
+                let flattened_rows: Vec<$fr> = (0..16).map(|_| <$fr>::random(&mut rng)).collect();
+                let row_blindings: Vec<$fr> = (0..4).map(|_| <$fr>::random(&mut rng)).collect();
+                let mut row_commitments =
+                    row_commitments(&setup, &flattened_rows, row_len, &row_blindings);
+                row_commitments[0] = row_commitments[1];
+                let (opening, _) = <$vc>::open_committed_rows(
+                    &flattened_rows,
+                    &row_blindings,
+                    row_len,
+                    &row_point,
+                    &entry_point,
+                )
+                .unwrap();
+
+                let err = <$vc>::verify_committed_rows(
+                    &setup,
+                    &row_commitments,
+                    &row_point,
+                    &entry_point,
+                    &opening,
+                )
+                .unwrap_err();
+                assert!(matches!(err, VectorOpeningError::CommitmentMismatch));
+            }
+
+            #[test]
+            fn committed_rows_opening_rejects_invalid_dimensions() {
+                let row_point = [<$fr>::from_u64(2), <$fr>::from_u64(3)];
+                let entry_point = [<$fr>::from_u64(5), <$fr>::from_u64(7)];
+                let flattened_rows = vec![<$fr>::from_u64(1); 16];
+                let row_blindings = vec![<$fr>::from_u64(9); 4];
+
+                let err = <$vc>::open_committed_rows(
+                    &flattened_rows,
+                    &row_blindings,
+                    0,
+                    &row_point,
+                    &entry_point,
+                )
+                .unwrap_err();
+                assert!(matches!(err, VectorOpeningError::RowLenZero));
+
+                let err = <$vc>::open_committed_rows(
+                    &flattened_rows,
+                    &row_blindings,
+                    3,
+                    &row_point,
+                    &entry_point,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    err,
+                    VectorOpeningError::RowLenNotPowerOfTwo { row_len: 3 }
+                ));
+
+                let err = <$vc>::open_committed_rows(
+                    &flattened_rows,
+                    &row_blindings,
+                    4,
+                    &row_point,
+                    &entry_point[..1],
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    err,
+                    VectorOpeningError::EntryPointLengthMismatch {
+                        expected: 2,
+                        got: 1
+                    }
+                ));
+
+                let err = <$vc>::open_committed_rows(
+                    &flattened_rows,
+                    &row_blindings[..3],
+                    4,
+                    &row_point,
+                    &entry_point,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    err,
+                    VectorOpeningError::RowBlindingsLengthMismatch {
+                        expected: 4,
+                        got: 3
+                    }
+                ));
+
+                let err = <$vc>::open_committed_rows(
+                    &[<$fr>::from_u64(1); 17],
+                    &row_blindings,
+                    4,
+                    &row_point,
+                    &entry_point,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    err,
+                    VectorOpeningError::FlattenedRowsTooLong { max: 16, got: 17 }
+                ));
+
+                let err = <$vc>::open_committed_rows(
+                    &flattened_rows,
+                    &row_blindings,
+                    4,
+                    &vec![<$fr>::from_u64(1); usize::BITS as usize],
+                    &entry_point,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    err,
+                    VectorOpeningError::PointTooLarge { point_len } if point_len == usize::BITS as usize
+                ));
+            }
+
+            #[test]
+            fn committed_rows_verifier_rejects_invalid_dimensions() {
+                let setup = deterministic_setup(2);
+                let row_point = [<$fr>::from_u64(2), <$fr>::from_u64(3)];
+                let entry_point = [<$fr>::from_u64(5), <$fr>::from_u64(7)];
+                let row_commitments = vec![<$g1>::identity(); 3];
+                let opening = VectorCommitmentOpening {
+                    combined_vector: vec![<$fr>::from_u64(1); 4],
+                    combined_blinding: <$fr>::from_u64(9),
+                };
+
+                let err = <$vc>::verify_committed_rows(
+                    &setup,
+                    &row_commitments,
+                    &row_point,
+                    &entry_point,
+                    &opening,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    err,
+                    VectorOpeningError::RowCommitmentsLengthMismatch {
+                        expected: 4,
+                        got: 3
+                    }
+                ));
+
+                let row_commitments = vec![<$g1>::identity(); 4];
+                let err = <$vc>::verify_committed_rows(
+                    &setup,
+                    &row_commitments,
+                    &row_point,
+                    &entry_point,
+                    &opening,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    err,
+                    VectorOpeningError::CommitmentCapacityExceeded {
+                        capacity: 2,
+                        row_len: 4
+                    }
+                ));
+            }
+        }
+    };
+}
+
+#[cfg(any(feature = "bn254", feature = "bls12-381"))]
+use jolt_crypto::Pedersen;
+
+#[cfg(feature = "bn254")]
+use jolt_crypto::{Bn254, Bn254G1};
+#[cfg(feature = "bn254")]
+use jolt_field::Fr;
+#[cfg(feature = "bn254")]
+curve_pedersen_tests!(bn254, Bn254, Bn254G1, Fr, Pedersen<Bn254G1>);
+
+#[cfg(feature = "bls12-381")]
+use jolt_crypto::{Bls12381, Bls12381G1};
+#[cfg(feature = "bls12-381")]
+use jolt_field::Bls12381Fr;
+#[cfg(feature = "bls12-381")]
+curve_pedersen_tests!(
+    bls12_381,
+    Bls12381,
+    Bls12381G1,
+    Bls12381Fr,
+    Pedersen<Bls12381G1>
+);

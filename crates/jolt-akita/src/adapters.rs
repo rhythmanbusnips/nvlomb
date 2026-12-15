@@ -1,0 +1,675 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+use std::{collections::BTreeMap, sync::Arc};
+
+use crate::configs::JoltDenseFull;
+use crate::deferred::InheritedSetupClaims;
+use crate::AkitaScheduleArtifacts;
+use akita_config::{CommitmentConfig, SetupRequirements};
+use akita_params::SetupMatrixCapacity;
+use akita_pcs::{
+    new_prover_setup, AkitaCommitmentScheme, AkitaError, AkitaProverSetup as BackendProverSetup,
+    CommitmentHandle, CpuBackend, DensePoly, OneHotPoly,
+};
+use akita_prover::backend::SetupBatchBackend;
+use akita_types::setup_claims::{SetupBatchMemory, SetupPolynomialId, SetupQuery};
+use akita_types::{derive_public_matrix_prefix, AkitaExpandedSetup};
+use jolt_akita_verifier::one_hot_family::with_one_hot_family;
+use jolt_field::Zero;
+use jolt_openings::{GroupSetupMetadata, OpeningsError};
+use jolt_poly::{MultilinearPoly, OneHotIndexOrder, OneHotPolynomial, Polynomial};
+
+pub(crate) use jolt_akita_verifier::adapters::{
+    akita_error, domain_size, invalid_batch, invalid_setup, reverse_point, serialize_akita,
+    validate_one_hot_k, AkitaBackendCommitment, AkitaBackendFlavor, AkitaBackendVerifierSetup,
+    AkitaBatchProof, AkitaCommitment, AkitaConfig, AkitaField, AkitaLayoutDigest, AkitaSetupFlavor,
+    AkitaSetupParams, AkitaVerifierSetup,
+};
+pub(crate) use jolt_akita_verifier::pool::with_backend_pool;
+
+/// Smallest A dimension accepted by the delegated adaptive policy. Source
+/// objects use this only for dimension-independent flat storage metadata;
+/// each generated schedule still selects its exact per-role dimensions.
+pub(crate) const AKITA_SOURCE_RING_DIMENSION: usize =
+    akita_config::proof_optimized::fp128::Dense::A_RING_DIMENSIONS[0];
+const _: () = assert!(
+    AKITA_SOURCE_RING_DIMENSION
+        == akita_config::proof_optimized::fp128::OneHot::A_RING_DIMENSIONS[0]
+);
+pub(crate) type AkitaBackendExtField = <AkitaConfig as CommitmentConfig>::ExtField;
+
+pub(crate) type AkitaBackendHint = CommitmentHandle<AkitaField, AkitaBackendExtField>;
+pub(crate) type AkitaBackendDensePoly = DensePoly<AkitaField>;
+pub(crate) type AkitaBackendOneHotPoly = OneHotPoly<AkitaField, u8>;
+/// The owning CPU backend: prepared setup transforms plus every commitment
+/// handle's source. Handles only prove on the backend that committed them.
+pub(crate) type AkitaBackend = CpuBackend<AkitaField, AkitaBackendExtField>;
+pub(crate) type AkitaBackendProverSetup = BackendProverSetup<AkitaField>;
+
+#[derive(Debug)]
+pub(crate) struct FullWidthBackendSetup {
+    pub(crate) scheme: AkitaCommitmentScheme<JoltDenseFull>,
+    /// The setup `backend` was built on.
+    pub(crate) expanded: Arc<AkitaExpandedSetup<AkitaField>>,
+    pub(crate) backend: Arc<AkitaBackend>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AkitaProverSetup {
+    pub(crate) inherited_setup: Option<Arc<InheritedSetupClaims>>,
+    pub(crate) full_width: BTreeMap<usize, Arc<FullWidthBackendSetup>>,
+    pub(crate) backend_prover_setup: Option<Arc<AkitaBackendProverSetup>>,
+    pub(crate) cpu_backend: Option<Arc<AkitaBackend>>,
+    pub(crate) one_hot_backend_prover_setup: Option<Arc<AkitaBackendProverSetup>>,
+    pub(crate) one_hot_cpu_backend: Option<Arc<AkitaBackend>>,
+    pub(crate) schedule_artifacts: Arc<AkitaScheduleArtifacts>,
+    pub(crate) verifier: AkitaVerifierSetup,
+}
+
+impl AkitaProverSetup {
+    /// Provision a power-of-two public prefix before making commitments.
+    /// Reuse prepared state when it already covers the requested domain.
+    pub fn with_setup_domain(mut self, field_len: usize) -> Result<Self, OpeningsError> {
+        if !field_len.is_power_of_two() {
+            return Err(invalid_batch("setup domain must be a power of two"));
+        }
+        let (prover, backend) = self.one_hot_backend()?;
+        if prover.expanded.descriptor().num_field_elements >= field_len {
+            return Ok(self);
+        }
+        let ring_switch_cache_limit = backend.max_cached_ring_switch_elements();
+        let mut prover = prover.clone();
+        let mut descriptor = prover.expanded.descriptor().clone();
+        descriptor.num_field_elements = field_len;
+        let matrix = derive_public_matrix_prefix(field_len, &descriptor.setup_seed);
+        prover.expanded = Arc::new(
+            AkitaExpandedSetup::from_trusted_seed_derived_parts_unchecked(descriptor, matrix),
+        );
+        let public = one_hot_setup_verifier(&self.verifier, &prover)?;
+        let backend = AkitaBackend::with_ring_switch_cache_limit(
+            Arc::clone(&prover.expanded),
+            ring_switch_cache_limit,
+        )
+        .map_err(akita_error)?;
+        // Other flavors and decoded catalogs remain valid. Detach only this
+        // setup's one-hot cache; clones keep their original prepared verifier.
+        self.verifier.clear_one_hot_backend();
+        self.one_hot_cpu_backend = Some(Arc::new(backend));
+        self.one_hot_backend_prover_setup = Some(Arc::new(prover));
+        self.verifier.prime_backend_cache(None, Some(public))?;
+        Ok(self)
+    }
+
+    /// Rebuilds every backend so that an opening streams its ring-switch NTT
+    /// operations: a kernel transforms the public-matrix rows of a
+    /// ring-switch relation as it reads them, where a default backend retains
+    /// their NTT form until the opening returns. Openings hold less memory
+    /// and take longer on large traces. Call before making commitments: a
+    /// handle proves only on the backend that committed it. Proofs keep their
+    /// bytes, because the route does not change the relation rows:
+    /// akita-cpu-backend's `arithmetic/streamed_tests.rs` checks that both
+    /// routes return equal rows.
+    pub fn with_streamed_ring_switch(mut self) -> Result<Self, OpeningsError> {
+        let streamed = |expanded: &Arc<AkitaExpandedSetup<AkitaField>>| {
+            AkitaBackend::with_ring_switch_cache_limit(Arc::clone(expanded), 0)
+                .map(Arc::new)
+                .map_err(akita_error)
+        };
+        if let Some(setup) = &self.backend_prover_setup {
+            self.cpu_backend = Some(streamed(&setup.expanded)?);
+        }
+        let cached_one_hot = self.one_hot_cpu_backend.clone();
+        if let Some(setup) = &self.one_hot_backend_prover_setup {
+            self.one_hot_cpu_backend = Some(streamed(&setup.expanded)?);
+        }
+        for full_width in self.full_width.values_mut() {
+            let backend = match (&cached_one_hot, &self.one_hot_cpu_backend) {
+                (Some(cached), Some(one_hot)) if Arc::ptr_eq(cached, &full_width.backend) => {
+                    Arc::clone(one_hot)
+                }
+                _ => streamed(&full_width.expanded)?,
+            };
+            *full_width = Arc::new(FullWidthBackendSetup {
+                scheme: full_width.scheme.clone(),
+                expanded: Arc::clone(&full_width.expanded),
+                backend,
+            });
+        }
+        Ok(self)
+    }
+
+    pub fn required_setup_domain_len(&self) -> Result<usize, OpeningsError> {
+        self.one_hot_backend()?
+            .0
+            .expanded
+            .descriptor()
+            .num_field_elements
+            .checked_next_power_of_two()
+            .ok_or_else(|| invalid_batch("setup domain overflows"))
+    }
+
+    pub fn with_inherited_setup(mut self, claims: InheritedSetupClaims) -> Self {
+        self.inherited_setup = Some(Arc::new(claims));
+        self
+    }
+
+    /// Host-side advice generation. Its answers remain unauthenticated until
+    /// the outer opening discharges the guest's exported obligations.
+    pub fn prepare_setup_answer(
+        &self,
+        polynomial: &SetupPolynomialId,
+        query: &SetupQuery<AkitaField>,
+    ) -> Result<AkitaField, AkitaError> {
+        let (_, backend) = self
+            .one_hot_backend()
+            .map_err(|e| AkitaError::InvalidInput(e.to_string()))?;
+        backend
+            .prepare_setup_query(polynomial, query, 2, SetupBatchMemory::Regenerate)
+            .map(|(value, _)| value)
+    }
+
+    pub fn max_num_vars(&self) -> usize {
+        self.verifier.max_num_vars
+    }
+
+    pub fn max_num_polys_per_commitment_group(&self) -> usize {
+        self.verifier.max_num_polys_per_commitment_group
+    }
+
+    pub fn max_total_batch_polys(&self) -> usize {
+        self.verifier.max_total_batch_polys
+    }
+
+    pub fn default_layout_digest(&self) -> [u8; 32] {
+        self.verifier.default_layout_digest
+    }
+
+    pub fn one_hot_k(&self) -> usize {
+        self.verifier.one_hot_k
+    }
+
+    /// Releases transformed setup slots after the trace commitment. Later
+    /// opening work rebuilds the slots on first use.
+    pub fn release_post_commit_ntt_residency(&self) -> Result<(), OpeningsError> {
+        for backend in [
+            self.cpu_backend.as_deref(),
+            self.one_hot_cpu_backend.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(
+            self.full_width
+                .values()
+                .filter(|setup| {
+                    !self
+                        .one_hot_cpu_backend
+                        .as_ref()
+                        .is_some_and(|owner| Arc::ptr_eq(owner, &setup.backend))
+                })
+                .map(|setup| setup.backend.as_ref()),
+        ) {
+            let _ = backend.trim_caches().map_err(invalid_setup)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dense_backend(
+        &self,
+    ) -> Result<(&AkitaBackendProverSetup, &AkitaBackend), OpeningsError> {
+        self.backend_prover_setup
+            .as_deref()
+            .zip(self.cpu_backend.as_deref())
+            .ok_or_else(|| {
+                OpeningsError::InvalidSetup(
+                    "this Akita setup was built without the dense-flavor backend".to_string(),
+                )
+            })
+    }
+
+    pub(crate) fn one_hot_backend(
+        &self,
+    ) -> Result<(&AkitaBackendProverSetup, &AkitaBackend), OpeningsError> {
+        let prover_setup = self
+            .one_hot_backend_prover_setup
+            .as_deref()
+            .ok_or_else(|| invalid_batch("Akita setup has no one-hot backend"))?;
+        let backend = self
+            .one_hot_cpu_backend
+            .as_deref()
+            .ok_or_else(|| invalid_batch("Akita setup has no prepared one-hot backend"))?;
+        Ok((prover_setup, backend))
+    }
+}
+
+impl GroupSetupMetadata for AkitaProverSetup {
+    fn max_num_vars(&self) -> usize {
+        self.max_num_vars()
+    }
+
+    fn max_num_polys_per_commitment_group(&self) -> usize {
+        self.max_num_polys_per_commitment_group()
+    }
+
+    fn max_total_batch_polys(&self) -> usize {
+        self.max_total_batch_polys()
+    }
+
+    fn default_layout_digest(&self) -> [u8; 32] {
+        self.default_layout_digest()
+    }
+
+    fn one_hot_k(&self) -> usize {
+        self.one_hot_k()
+    }
+
+    fn one_hot_num_chunks(&self) -> usize {
+        self.verifier.akita_chunk_profile().num_chunks()
+    }
+
+    fn one_hot_num_chunked_levels(&self) -> usize {
+        self.verifier.akita_chunk_profile().levels
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AkitaProverHint {
+    pub(crate) commitment: AkitaCommitment,
+    /// The public committed group and the backend handle retaining its exact
+    /// source, produced at commit time and consumed when opening.
+    pub(crate) backend: Option<(AkitaBackendCommitment, AkitaBackendHint)>,
+    pub(crate) source: AkitaHintSource,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AkitaHintSource {
+    Dense { poly_count: usize },
+    OneHot { poly_count: usize, one_hot_k: usize },
+    TraceOneHot { poly_count: usize, one_hot_k: usize },
+}
+
+impl Default for AkitaHintSource {
+    fn default() -> Self {
+        Self::Dense { poly_count: 0 }
+    }
+}
+
+impl AkitaHintSource {
+    pub(crate) const fn backend_flavor(self) -> AkitaBackendFlavor {
+        match self {
+            Self::Dense { .. } => AkitaBackendFlavor::Dense,
+            Self::OneHot { .. } | Self::TraceOneHot { .. } => AkitaBackendFlavor::OneHot,
+        }
+    }
+
+    pub(crate) const fn kind(self) -> &'static str {
+        match self {
+            Self::Dense { .. } => "dense",
+            Self::OneHot { .. } => "one_hot",
+            Self::TraceOneHot { .. } => "trace_one_hot",
+        }
+    }
+
+    pub(crate) const fn len(self) -> usize {
+        match self {
+            Self::Dense { poly_count }
+            | Self::OneHot { poly_count, .. }
+            | Self::TraceOneHot { poly_count, .. } => poly_count,
+        }
+    }
+}
+
+/// `2^num_vars`, or `None` when it does not fit in `usize`.
+pub(crate) fn one_hot_polynomial<P>(
+    polynomial: &P,
+    one_hot_k: usize,
+) -> Result<Option<AkitaBackendOneHotPoly>, OpeningsError>
+where
+    P: MultilinearPoly<AkitaField> + ?Sized,
+{
+    if !polynomial.is_one_hot()
+        || polynomial.one_hot_k() != Some(one_hot_k)
+        || polynomial.one_hot_index_order() != Some(OneHotIndexOrder::RowMajor)
+    {
+        return Ok(None);
+    }
+
+    let indices = polynomial
+        .one_hot_indices()
+        .ok_or_else(|| invalid_batch("Jolt one-hot polynomial did not expose its indices"))?;
+    let _ = validate_one_hot_k(one_hot_k)?;
+    AkitaBackendOneHotPoly::new(one_hot_k, indices.to_vec())
+        .map(Some)
+        .map_err(akita_error)
+}
+
+pub(crate) fn owned_one_hot_polynomial(
+    polynomial: OneHotPolynomial,
+    one_hot_k: usize,
+) -> Result<AkitaBackendOneHotPoly, OpeningsError> {
+    if polynomial.k() != one_hot_k || polynomial.index_order() != OneHotIndexOrder::RowMajor {
+        return Err(invalid_batch(format!(
+            "Akita owned one-hot polynomial requires row-major K={one_hot_k}"
+        )));
+    }
+    let _ = validate_one_hot_k(one_hot_k)?;
+    AkitaBackendOneHotPoly::new(one_hot_k, polynomial.into_indices()).map_err(akita_error)
+}
+
+/// The one-hot backend prover setup `setup` describes, sized by
+/// [`AkitaVerifierSetup::one_hot_backend_num_vars`], rejected by
+/// [`check_matrix_bytes`] before generation when `matrix_byte_limit` is set.
+pub(crate) fn one_hot_setup_prover(
+    setup: &AkitaVerifierSetup,
+    matrix_byte_limit: Option<usize>,
+) -> Result<AkitaBackendProverSetup, OpeningsError> {
+    let max_num_vars = setup.one_hot_backend_num_vars()?;
+    let max_num_polys = setup.max_total_batch_polys;
+    let scheme = setup.typed_one_hot_catalog()?;
+    with_backend_pool(|| {
+        with_one_hot_family!(scheme scheme, |scheme| {
+            let requirements =
+                SetupRequirements::from_catalog(scheme, max_num_vars, max_num_polys)
+                    .map_err(invalid_setup)?;
+            if let Some(limit) = matrix_byte_limit {
+                check_matrix_bytes::<AkitaField>(
+                    requirements.matrix_capacity().num_field_elements,
+                    limit,
+                )?;
+            }
+            new_prover_setup(&requirements).map_err(invalid_setup)
+        })
+    })
+}
+
+/// Rejects a flat public matrix of `num_field_elements` `F` elements, the
+/// `matrix_capacity` that [`new_prover_setup`] generates and the setup keeps,
+/// when it needs more than `limit` bytes, with
+/// [`OpeningsError::SetupExceedsBudget`]. A size past `usize::MAX` is an
+/// [`OpeningsError::InvalidSetup`]: no address space holds it, limit or not.
+/// Nothing else the setup allocates is counted: the setup-prefix export
+/// streams each required slot's commitment from that matrix through per-slot
+/// buffers, and keeps the commitments and hints.
+///
+/// This prices generation followed by export. With Akita's
+/// `disk-persistence` feature, off in this build, a cache hit returns before
+/// either, so enabling it requires gating or repricing this check.
+fn check_matrix_bytes<F>(num_field_elements: usize, limit: usize) -> Result<(), OpeningsError> {
+    match num_field_elements.checked_mul(size_of::<F>()) {
+        Some(required) if required <= limit => Ok(()),
+        Some(required) => Err(OpeningsError::SetupExceedsBudget { required, limit }),
+        None => Err(OpeningsError::InvalidSetup(
+            "Akita setup matrix bytes overflow usize".into(),
+        )),
+    }
+}
+
+pub(crate) fn one_hot_setup_verifier(
+    setup: &AkitaVerifierSetup,
+    prover_setup: &AkitaBackendProverSetup,
+) -> Result<AkitaBackendVerifierSetup, OpeningsError> {
+    let _ = setup.typed_one_hot_catalog()?;
+    backend_verifier_setup(prover_setup)
+}
+
+pub(crate) fn backend_verifier_setup(
+    prover_setup: &AkitaBackendProverSetup,
+) -> Result<AkitaBackendVerifierSetup, OpeningsError> {
+    let capacity = SetupMatrixCapacity {
+        num_field_elements: prover_setup.expanded.shared_matrix().num_field_elements(),
+    };
+    with_backend_pool(|| prover_setup.to_verifier_setup(capacity)).map_err(invalid_setup)
+}
+
+pub(crate) fn dense_polynomials(
+    polynomials: &[Polynomial<AkitaField>],
+) -> Result<Vec<AkitaBackendDensePoly>, OpeningsError> {
+    polynomials
+        .iter()
+        .map(|poly| {
+            let evals = jolt_to_akita_evals(poly.num_vars(), poly.evals())?;
+            AkitaBackendDensePoly::from_field_evals(poly.num_vars(), evals).map_err(akita_error)
+        })
+        .collect()
+}
+
+/// Dense evaluations retain Jolt's row-major order, just like one-hot sources.
+/// Opening adapters reverse the coordinates to match Akita's variable order.
+#[doc(hidden)]
+pub fn jolt_to_akita_evals(
+    num_vars: usize,
+    jolt_evals: &[AkitaField],
+) -> Result<Vec<AkitaField>, OpeningsError> {
+    let Some(expected) = domain_size(num_vars) else {
+        return Err(invalid_batch(format!(
+            "Akita polynomial dimension {num_vars} exceeds usize bit width"
+        )));
+    };
+    if jolt_evals.len() != expected {
+        return Err(invalid_batch(format!(
+            "Akita polynomial has {} evaluations but dimension {num_vars} requires {expected}",
+            jolt_evals.len()
+        )));
+    }
+    Ok(jolt_evals.to_vec())
+}
+
+/// Materializes a polynomial's evaluations in Jolt's row-major order.
+/// Both dense and one-hot openings reverse coordinates at the backend boundary.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "for_each_row yields exactly 2^num_vars evaluations"
+)]
+pub(crate) fn akita_ordered_evaluations<P>(polynomial: &P) -> Result<Vec<AkitaField>, OpeningsError>
+where
+    P: MultilinearPoly<AkitaField> + ?Sized,
+{
+    let num_vars = polynomial.num_vars();
+    if let Some(evals) = polynomial.dense_evaluations() {
+        return jolt_to_akita_evals(num_vars, evals);
+    }
+    let Some(len) = domain_size(num_vars) else {
+        return Err(invalid_batch(format!(
+            "Akita polynomial dimension {num_vars} exceeds usize bit width"
+        )));
+    };
+    let mut evals = vec![AkitaField::zero(); len];
+    let mut jolt_index = 0usize;
+    polynomial.for_each_row(num_vars, &mut |_, row| {
+        for &eval in row {
+            evals[jolt_index] = eval;
+            jolt_index += 1;
+        }
+    });
+    Ok(evals)
+}
+
+pub(crate) fn commit_failed(error: impl ToString) -> OpeningsError {
+    OpeningsError::CommitFailed(error.to_string())
+}
+
+pub(crate) fn prove_failed(error: impl ToString) -> OpeningsError {
+    OpeningsError::ProveFailed(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "tests assert successful conversions and exact error text"
+    )]
+
+    use super::*;
+    use akita_types::RingVec;
+    use jolt_akita_verifier::adapters::{deserialize_akita, AkitaBackendCommitmentPayload};
+    use jolt_field::Ring;
+
+    fn af(value: u64) -> AkitaField {
+        AkitaField::from_u64(value)
+    }
+
+    /// A matrix at the limit passes and one element more is a budget
+    /// rejection carrying both sizes; a size past `usize::MAX` is a malformed
+    /// setup at every limit.
+    #[test]
+    fn matrix_byte_check_rejects_above_the_limit_and_past_the_address_space() {
+        assert_eq!(check_matrix_bytes::<u64>(4, 32), Ok(()));
+        assert_eq!(
+            check_matrix_bytes::<u64>(5, 32),
+            Err(OpeningsError::SetupExceedsBudget {
+                required: 40,
+                limit: 32
+            })
+        );
+        assert!(matches!(
+            check_matrix_bytes::<u64>(usize::MAX, usize::MAX),
+            Err(OpeningsError::InvalidSetup(_))
+        ));
+    }
+
+    #[test]
+    fn jolt_to_akita_evals_passes_zero_var_polynomials_through() {
+        let jolt = [af(99)];
+        assert_eq!(
+            jolt_to_akita_evals(0, &jolt).expect("constant polynomial converts"),
+            vec![af(99)],
+        );
+    }
+
+    #[test]
+    fn dense_ordering_preserves_row_major_evaluations() {
+        for num_vars in [0, 1, 3, 9, 13, 14, 15, 18] {
+            // f(x) = 7 + sum_j 3^j x_j identifies each Boolean assignment.
+            // Dense sources keep Jolt's high-bit-first row-major indexing.
+            let weights: Vec<_> = (0..num_vars).map(|j| 3u64.pow(j as u32)).collect();
+            let value = |index: usize| {
+                af(7 + weights
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, weight)| {
+                        let bit = num_vars - 1 - j;
+                        ((index >> bit) & 1 == 1).then_some(*weight)
+                    })
+                    .sum::<u64>())
+            };
+            let polynomial = Polynomial::new((0..1usize << num_vars).map(value).collect());
+            let ordered = akita_ordered_evaluations(&polynomial).unwrap();
+            assert_eq!(ordered.len(), 1usize << num_vars);
+            for (index, actual) in ordered.into_iter().enumerate() {
+                assert_eq!(actual, value(index), "dimension {num_vars}, index {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn jolt_to_akita_evals_rejects_length_domain_mismatch() {
+        let error = jolt_to_akita_evals(2, &[af(1), af(2), af(3)]).unwrap_err();
+        assert!(matches!(error, OpeningsError::InvalidBatch(_)));
+        assert_eq!(
+            error.to_string(),
+            "invalid batch opening: Akita polynomial has 3 evaluations but dimension 2 requires 4",
+        );
+    }
+
+    #[test]
+    fn jolt_to_akita_evals_rejects_dimension_beyond_usize_width() {
+        let error = jolt_to_akita_evals(usize::BITS as usize, &[]).unwrap_err();
+        assert!(matches!(error, OpeningsError::InvalidBatch(_)));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid batch opening: Akita polynomial dimension {} exceeds usize bit width",
+                usize::BITS
+            ),
+        );
+    }
+
+    /// Jolt uses high-bit-first coordinates and Akita uses low-bit-first
+    /// coordinates. Keep the table and reverse only the opening point.
+    #[test]
+    fn row_major_evals_and_reversed_point_preserve_mle_evaluation() {
+        fn mle(evals: &[AkitaField], point: &[AkitaField], little_endian: bool) -> AkitaField {
+            let one = af(1);
+            let mut acc = af(0);
+            for (index, &eval) in evals.iter().enumerate() {
+                let mut weight = one;
+                for (variable, &coordinate) in point.iter().enumerate() {
+                    let bit_index = if little_endian {
+                        variable
+                    } else {
+                        point.len() - 1 - variable
+                    };
+                    let bit = (index >> bit_index) & 1;
+                    weight *= if bit == 1 {
+                        coordinate
+                    } else {
+                        one - coordinate
+                    };
+                }
+                acc += weight * eval;
+            }
+            acc
+        }
+
+        let evals: Vec<AkitaField> = (0..8).map(|value| af(100 + 7 * value)).collect();
+        let point = vec![af(3), af(17), af(29)];
+        let retained = jolt_to_akita_evals(3, &evals).expect("well-formed evaluations convert");
+
+        assert_eq!(retained, evals);
+        assert_eq!(
+            mle(&retained, &reverse_point(&point), true),
+            mle(&evals, &point, false),
+        );
+        // Asymmetric coordinates ensure omitting the point reversal fails.
+        assert_ne!(mle(&retained, &point, true), mle(&evals, &point, false),);
+    }
+
+    struct HugeDimensionPoly;
+
+    impl MultilinearPoly<AkitaField> for HugeDimensionPoly {
+        fn num_vars(&self) -> usize {
+            usize::BITS as usize
+        }
+
+        fn evaluate(&self, _point: &[AkitaField]) -> AkitaField {
+            unreachable!("the dimension check rejects before any evaluation")
+        }
+
+        fn for_each_row(&self, _sigma: usize, _f: &mut dyn FnMut(usize, &[AkitaField])) {
+            unreachable!("the dimension check rejects before any row is streamed")
+        }
+    }
+
+    #[test]
+    fn akita_ordered_evaluations_rejects_unrepresentable_domains() {
+        let err = akita_ordered_evaluations(&HugeDimensionPoly)
+            .expect_err("2^64 evaluation domain must overflow");
+        assert!(
+            matches!(&err, OpeningsError::InvalidBatch(message) if message.contains("bit width")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn deserialize_akita_rejects_trailing_bytes() {
+        // The wire form carries coefficients only, so the fixture stays D-free.
+        let payload = AkitaBackendCommitmentPayload::new(RingVec::from_coeffs(
+            (1..=64).map(AkitaField::from_u64).collect(),
+        ));
+        let coeff_len = payload.rows().coeff_len();
+        let mut bytes = serialize_akita(&payload).expect("payload serializes");
+        let roundtrip: AkitaBackendCommitmentPayload =
+            deserialize_akita(&bytes, &coeff_len).expect("exact bytes deserialize");
+        assert_eq!(roundtrip, payload);
+
+        bytes.push(0);
+        let err = deserialize_akita::<AkitaBackendCommitmentPayload>(&bytes, &coeff_len)
+            .expect_err("trailing bytes must be rejected");
+        assert!(
+            matches!(&err, OpeningsError::InvalidBatch(message) if message.contains("trailing bytes")),
+            "unexpected error: {err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod setup_tests;

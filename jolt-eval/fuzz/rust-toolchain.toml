@@ -1,0 +1,5 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+[toolchain]
+channel = "nightly-2026-08-24"
+targets = ["riscv64imac-unknown-none-elf"]
+components = ["llvm-tools-preview", "rust-src"]

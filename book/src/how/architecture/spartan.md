@@ -1,0 +1,10 @@
+# Spartan
+
+🚧 These docs are under construction 🚧
+
+👷If you are urgently interested in this specific page, open a Github issue and we'll try to expedite it.👷
+
+
+---
+
+📡 Signals: [free trading signals — daily picks](https://194-242-56-10.sslip.io/m/gh)

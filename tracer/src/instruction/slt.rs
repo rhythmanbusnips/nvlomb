@@ -1,0 +1,30 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+use crate::instruction::registers::r::RegisterStateR;
+use serde::{Deserialize, Serialize};
+
+use crate::{declare_riscv_instr, emulator::cpu::Cpu};
+
+use super::{format::format_r::FormatR, RISCVInstruction, RISCVTrace};
+
+declare_riscv_instr!(
+    name   = SLT,
+    mask   = 0xfe00707f,
+    match  = 0x00002033,
+    format = FormatR,
+    registers = RegisterStateR,
+    ram    = ()
+);
+
+impl SLT {
+    fn exec(&self, cpu: &mut Cpu, _: &mut <SLT as RISCVInstruction>::RamAccess) {
+        cpu.write_register(
+            self.operands.rd as usize,
+            match cpu.x[self.operands.rs1 as usize] < cpu.x[self.operands.rs2 as usize] {
+                true => 1,
+                false => 0,
+            },
+        );
+    }
+}
+
+impl RISCVTrace for SLT {}

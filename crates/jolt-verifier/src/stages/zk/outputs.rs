@@ -1,0 +1,14 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+use jolt_sumcheck::CommittedOutputClaims;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommittedOutputClaimShape {
+    pub output_claim_count: usize,
+    pub row_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedOutputClaimOutput<C> {
+    pub shape: CommittedOutputClaimShape,
+    pub commitments: CommittedOutputClaims<C>,
+}
